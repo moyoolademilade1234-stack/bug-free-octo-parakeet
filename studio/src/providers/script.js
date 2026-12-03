@@ -2,6 +2,7 @@ import Anthropic from "@anthropic-ai/sdk";
 import { z } from "zod";
 import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
 import { config } from "../config.js";
+import { geminiScript } from "./gemini.js";
 
 const SceneSchema = z.object({
   heading: z.string().describe("Short scene title, e.g. 'The Lighthouse at Dusk'"),
@@ -27,16 +28,17 @@ so every scene must be a single, visually clear moment: one location, one main a
 Image prompts must be self-contained (an image model sees only that prompt), concrete, and visual.
 Narration should be short enough to speak within the scene's duration (about 2.5 words per second).`;
 
-let client;
-async function claudeScript({ idea, sceneCount, style, tone }) {
-  client ||= new Anthropic();
-  const prompt = [
+const buildPrompt = ({ idea, sceneCount, style, tone }) => [
     `Idea: ${idea}`,
     `Number of scenes: exactly ${sceneCount}`,
     style ? `Visual style: ${style}` : "Visual style: choose one that suits the idea",
     tone ? `Tone: ${tone}` : "",
   ].filter(Boolean).join("\n");
 
+let client;
+async function claudeScript(opts) {
+  client ||= new Anthropic();
+  const prompt = buildPrompt(opts);
   const response = await client.beta.messages.create({
     model: config.claudeModel,
     max_tokens: 16000,
@@ -88,7 +90,17 @@ function demoScript({ idea, sceneCount, style }) {
   };
 }
 
+/** Returns { script, notice } — notice explains when the free template writer was used instead. */
 export async function writeScript(opts) {
-  if (config.scriptProvider === "claude") return claudeScript(opts);
-  return demoScript(opts);
+  if (config.scriptProvider === "demo") return { script: demoScript(opts), notice: null };
+  try {
+    const script = config.scriptProvider === "gemini"
+      ? ScriptSchema.parse(await geminiScript(SYSTEM, buildPrompt(opts)))
+      : await claudeScript(opts);
+    script.scenes = script.scenes.slice(0, 12);
+    return { script, notice: null };
+  } catch (e) {
+    console.warn(`[script] ${e.message} — using the template writer instead`);
+    return { script: demoScript(opts), notice: `${e.message}. Used the simple template writer instead; edit the scenes or try again later.` };
+  }
 }

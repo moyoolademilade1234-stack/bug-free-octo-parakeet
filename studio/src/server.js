@@ -8,8 +8,8 @@ import {
   projectMediaDir, mediaUrl, mediaPath,
 } from "./storage.js";
 import { writeScript } from "./providers/script.js";
-import { generateImage, generateClip, generateVoice, mediaProviderName } from "./providers/media.js";
-import { normaliseClip, concatClips, probeDuration } from "./ffmpeg.js";
+import { generateImage, generateClip, generateVoice, providers } from "./providers/media.js";
+import { normaliseClip, concatClips, probeDuration, ffmpeg } from "./ffmpeg.js";
 
 const app = express();
 app.use(express.json({ limit: "1mb" }));
@@ -47,11 +47,7 @@ const wrap = (fn) => (req, res) => fn(req, res).catch((e) => {
 });
 
 // ---------- Projects ----------
-app.get("/api/config", (_req, res) => res.json({
-  scriptProvider: config.scriptProvider,
-  mediaProvider: mediaProviderName(),
-  passwordProtected: Boolean(config.password),
-}));
+app.get("/api/config", (_req, res) => res.json({ ...providers(), passwordProtected: Boolean(config.password) }));
 
 app.get("/api/projects", wrap(async (_req, res) => res.json(await listProjects())));
 
@@ -72,7 +68,7 @@ app.post("/api/projects", wrap(async (req, res) => {
   const idea = String(req.body?.idea || "").trim();
   if (!idea) return res.status(400).json({ error: "Describe your film idea first." });
   const sceneCount = Math.max(2, Math.min(12, Number(req.body?.sceneCount) || 5));
-  const script = await writeScript({ idea, sceneCount, style: req.body?.style, tone: req.body?.tone });
+  const { script, notice } = await writeScript({ idea, sceneCount, style: req.body?.style, tone: req.body?.tone });
   const project = {
     id: newId(),
     idea,
@@ -81,6 +77,10 @@ app.post("/api/projects", wrap(async (req, res) => {
     style: script.style,
     character: script.character,
     scenes: script.scenes.map(blankScene),
+    voice: config.defaultVoice,
+    music: null,
+    musicVolume: 0.25,
+    notice,
     film: null,
     render: { status: "idle", error: null },
     createdAt: new Date().toISOString(),
@@ -96,7 +96,9 @@ app.get("/api/projects/:id", wrap(async (req, res) => {
 
 app.patch("/api/projects/:id", wrap(async (req, res) => {
   const p = await updateProject(req.params.id, (p) => {
-    for (const k of ["title", "logline", "style", "character"]) if (typeof req.body[k] === "string") p[k] = req.body[k];
+    for (const k of ["title", "logline", "style", "character", "voice"]) if (typeof req.body[k] === "string") p[k] = req.body[k];
+    if (req.body.musicVolume !== undefined) p.musicVolume = Math.max(0, Math.min(1, Number(req.body.musicVolume) || 0));
+    if (req.body.dismissNotice) p.notice = null;
   });
   res.json(p);
 }));
@@ -156,13 +158,26 @@ app.post("/api/projects/:id/scenes/:sid/upload", express.raw({ type: "image/*", 
   }));
 }));
 
+// Background music for the whole film (raw audio body).
+app.post("/api/projects/:id/music", express.raw({ type: "audio/*", limit: "50mb" }), wrap(async (req, res) => {
+  const dir = await projectMediaDir(req.params.id);
+  const ext = { "audio/mpeg": "mp3", "audio/wav": "wav", "audio/x-wav": "wav", "audio/ogg": "ogg", "audio/mp4": "m4a", "audio/x-m4a": "m4a", "audio/aac": "aac", "audio/flac": "flac" }[req.headers["content-type"]] || "mp3";
+  const name = `music-${Date.now()}.${ext}`;
+  await fs.writeFile(path.join(dir, name), req.body);
+  res.json(await updateProject(req.params.id, (p) => { p.music = mediaUrl(p.id, name); }));
+}));
+app.delete("/api/projects/:id/music", wrap(async (req, res) => {
+  res.json(await updateProject(req.params.id, (p) => { p.music = null; }));
+}));
+
 // ---------- Generation (runs in the background; the UI polls the project) ----------
 const STEPS = {
-  async image(p, s, index) {
+  async image(p, s, index, opts) {
     const dir = await projectMediaDir(p.id);
     const name = `${s.id}-img-${Date.now()}.jpg`;
     const prompt = [s.imagePrompt || s.action, p.style && `Style: ${p.style}`].filter(Boolean).join(". ");
-    await generateImage({ prompt, outPath: path.join(dir, name), index, heading: s.heading });
+    const seed = Math.floor(Math.random() * 1e9);
+    await generateImage({ prompt, outPath: path.join(dir, name), index, heading: s.heading, seed, mode: opts.imageMode });
     return { image: mediaUrl(p.id, name), clip: null };
   },
   async clip(p, s, index, opts) {
@@ -178,8 +193,8 @@ const STEPS = {
   async voice(p, s) {
     if (!s.narration.trim()) return { voice: null };
     const dir = await projectMediaDir(p.id);
-    const name = `${s.id}-voice-${Date.now()}.mp3`;
-    await generateVoice({ text: s.narration, outPath: path.join(dir, name) });
+    const name = `${s.id}-voice-${Date.now()}.${config.voiceProvider === "fal" ? "mp3" : "wav"}`;
+    await generateVoice({ text: s.narration, outPath: path.join(dir, name), voice: p.voice });
     return { voice: mediaUrl(p.id, name) };
   },
 };
@@ -258,7 +273,22 @@ app.post("/api/projects/:id/render", wrap(async (req, res) => {
       const list = path.join(dir, "parts.txt");
       await fs.writeFile(list, parts.map((f) => `file '${f.replace(/'/g, "'\\''")}'`).join("\n"));
       const name = `film-${Date.now()}.mp4`;
-      await concatClips(list, path.join(dir, name));
+      const joined = path.join(dir, p.music ? "joined.mp4" : name);
+      await concatClips(list, joined);
+      if (p.music) {
+        // Loop the music under the whole film, ducked low, with a 2s fade-out at the end.
+        const len = await probeDuration(joined);
+        const vol = p.musicVolume ?? 0.25;
+        await ffmpeg([
+          "-i", joined, "-stream_loop", "-1", "-i", mediaPath(p.music),
+          "-filter_complex",
+          `[1:a]aresample=44100,aformat=channel_layouts=stereo,volume=${vol},afade=t=in:d=1,afade=t=out:st=${Math.max(0, len - 2)}:d=2[m];` +
+            `[0:a][m]amix=inputs=2:duration=first:normalize=0[a]`,
+          "-map", "0:v", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-t", String(len),
+          "-movflags", "+faststart", path.join(dir, name),
+        ]);
+        await fs.rm(joined, { force: true });
+      }
       await updateProject(p.id, (p) => { p.film = mediaUrl(p.id, name); p.render = { status: "done", error: null }; });
     } catch (e) {
       console.error(e);
@@ -272,6 +302,7 @@ app.post("/api/projects/:id/render", wrap(async (req, res) => {
 
 app.listen(config.port, () => {
   console.log(`Short Film Studio running at http://localhost:${config.port}`);
-  console.log(`  script writer: ${config.scriptProvider}   media: ${config.mediaProvider}`);
+  const pr = providers();
+  console.log(`  script: ${pr.script}   images: ${pr.image}   video: ${pr.video}   voice: ${pr.voice}${pr.voices.length ? ` (${pr.voices.join(", ")})` : ""}`);
   if (!config.password) console.log("  (no APP_PASSWORD set: anyone who can reach this port can use it)");
 });

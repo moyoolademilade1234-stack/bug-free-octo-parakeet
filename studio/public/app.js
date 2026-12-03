@@ -43,10 +43,11 @@ async function boot() {
   try {
     cfg = await api("/api/config");
   } catch { return; }
-  const pill = (name, live) => `<span class="pill ${live ? "live" : ""}">${name}</span>`;
-  $("#providers").innerHTML =
-    `Script ${pill(cfg.scriptProvider === "claude" ? "Claude" : "Demo", cfg.scriptProvider === "claude")}` +
-    ` Media ${pill(cfg.mediaProvider === "fal" ? "fal.ai" : "Demo", cfg.mediaProvider === "fal")}`;
+  const NAMES = { gemini: "Gemini", claude: "Claude", demo: "Template", pollinations: "Pollinations", fal: "fal.ai",
+    local: "Pan & zoom", piper: "Piper", none: "Off" };
+  const PAID = ["claude", "fal"];
+  const pill = (label, v) => `<span class="pill ${v === "none" ? "" : "live"}" title="${PAID.includes(v) ? "Paid" : "Free"}">${label}: ${NAMES[v] || v}${PAID.includes(v) ? " $" : ""}</span>`;
+  $("#providers").innerHTML = pill("Script", cfg.script) + pill("Images", cfg.image) + pill("Video", cfg.video) + pill("Voice", cfg.voice);
   $("#logout").classList.toggle("hidden", !cfg.passwordProtected);
   route();
 }
@@ -160,11 +161,14 @@ function mediaHtml(s, i) {
   return `<span class="num">${i + 1}</span><span class="badges">${badges}</span>${inner}${working.length ? `<div class="spinner" style="position:relative;z-index:2"></div>` : ""}`;
 }
 
+const voHtml = (s) => (s.voice ? `<audio class="vo" src="${s.voice}" controls preload="none"></audio>` : "");
+
 function sceneHtml(s, i) {
   const busy = (k) => (s.status[k] === "working" ? "disabled" : "");
   return `
   <article class="scene" data-id="${s.id}">
     <div class="media">${mediaHtml(s, i)}</div>
+    <div class="vo-wrap">${voHtml(s)}</div>
     <div class="body">
       <input class="h" data-k="heading" value="${esc(s.heading)}" />
       <label>What happens</label><textarea data-k="action" rows="2">${esc(s.action)}</textarea>
@@ -178,7 +182,7 @@ function sceneHtml(s, i) {
     <div class="actions">
       <button class="btn small" data-act="image" ${busy("image")}>${s.image ? "↻ Image" : "Generate image"}</button>
       <button class="btn small ghost" data-act="clip" ${busy("clip")} ${s.image ? "" : "disabled"}>${s.clip ? "↻ Animate" : "Animate"}</button>
-      <button class="btn small ghost" data-act="voice" ${busy("voice")} ${s.narration ? "" : "disabled"} title="${cfg.mediaProvider === "fal" ? "" : "Needs an AI media provider"}">Voice</button>
+      <button class="btn small ghost" data-act="voice" ${busy("voice")} ${s.narration && cfg.voice !== "none" ? "" : "disabled"}>${s.voice ? "↻ Voice" : "Voice"}</button>
       <label class="btn small ghost" style="margin:0">Upload<input type="file" accept="image/*" hidden data-act="upload"></label>
       <span style="flex:1"></span>
       <button class="btn small ghost" data-act="left" ${i === 0 ? "disabled" : ""} title="Move earlier">←</button>
@@ -199,7 +203,8 @@ function filmHtml() {
 
 function renderProject() {
   const p = current;
-  const aiMedia = cfg.mediaProvider === "fal";
+  const aiVideo = cfg.video === "fal";
+  const hasVoice = cfg.voice !== "none";
   app.innerHTML = `
     <div class="editor-head">
       <div style="flex:1;min-width:280px">
@@ -209,16 +214,29 @@ function renderProject() {
       </div>
       <button class="btn danger small" id="del-proj">Delete film</button>
     </div>
+    ${p.notice ? `<div class="notice">${esc(p.notice)} <button class="btn small ghost" id="dismiss">OK</button></div>` : ""}
     <details class="look card">
-      <summary>Look &amp; characters (added to every image prompt)</summary>
-      <label>Visual style</label><textarea data-pk="style" rows="2">${esc(p.style)}</textarea>
+      <summary>Look, voice &amp; music</summary>
+      <label>Visual style (added to every image prompt)</label><textarea data-pk="style" rows="2">${esc(p.style)}</textarea>
       <label>Characters</label><textarea data-pk="character" rows="2">${esc(p.character)}</textarea>
+      <div class="row">
+        <div><label>Narrator voice</label>
+          ${cfg.voices.length
+            ? `<select data-pk="voice">${cfg.voices.map((v) => `<option ${v === (p.voice || cfg.defaultVoice) ? "selected" : ""}>${v}</option>`).join("")}</select>`
+            : `<div class="hint">${cfg.voice === "fal" ? "fal.ai voice" : "Run <code>npm run setup-voice</code> to add free voices"}</div>`}</div>
+        <div><label>Background music</label>
+          ${p.music
+            ? `<audio src="${p.music}" controls style="width:100%;height:38px"></audio><button class="btn small ghost" id="music-remove" style="margin-top:6px">Remove music</button>`
+            : `<label class="btn small ghost" style="margin:0;display:inline-block">Upload MP3/WAV<input type="file" accept="audio/*" hidden id="music-file"></label>
+               <div class="hint">Free music: YouTube Audio Library, Pixabay Music, Free Music Archive</div>`}</div>
+        <div><label>Music volume</label><input type="range" min="0" max="1" step="0.05" value="${p.musicVolume ?? 0.25}" data-pk="musicVolume" /></div>
+      </div>
     </details>
     <div class="toolbar">
       <button class="btn small" data-all="image">① Generate all images</button>
-      <button class="btn small ghost" data-all="clip">② Animate all${aiMedia ? " (AI)" : ""}</button>
-      ${aiMedia ? `<button class="btn small ghost" data-all="clip-local" title="Free: slow pan/zoom made on your computer">② Animate all (free pan &amp; zoom)</button>` : ""}
-      <button class="btn small ghost" data-all="voice" ${aiMedia ? "" : "disabled title='Needs an AI media provider'"}>③ Voiceovers</button>
+      <button class="btn small ghost" data-all="clip">② Animate all${aiVideo ? " (AI, paid)" : " (pan &amp; zoom)"}</button>
+      ${aiVideo ? `<button class="btn small ghost" data-all="clip-local" title="Free: slow pan/zoom made on your computer">② Animate all (free pan &amp; zoom)</button>` : ""}
+      <button class="btn small ghost" data-all="voice" ${hasVoice ? "" : "disabled title='Run npm run setup-voice first'"}>③ Voiceovers</button>
       <span class="sep"></span>
       <button class="btn small" id="render">④ Render film</button>
     </div>
@@ -242,6 +260,8 @@ function updateLive() {
     const sig = JSON.stringify([s.image, s.clip, s.status]);
     if (media.dataset.sig !== sig) { media.innerHTML = mediaHtml(s, i); media.dataset.sig = sig; }
     $(".err", card).textContent = s.error || "";
+    const vo = $(".vo-wrap", card);
+    if (vo.dataset.src !== (s.voice || "")) { vo.innerHTML = voHtml(s); vo.dataset.src = s.voice || ""; }
     $(".actions", card).replaceWith($(".actions", fresh));
     bindSceneActions(card, s);
   });
@@ -257,6 +277,23 @@ function bindProject() {
     el.addEventListener("input", debounce(async () => {
       current = await api(`/api/projects/${p.id}`, { method: "PATCH", body: { [el.dataset.pk]: el.value } });
     }, 600));
+  });
+  $("#dismiss")?.addEventListener("click", async () => {
+    current = await api(`/api/projects/${p.id}`, { method: "PATCH", body: { dismissNotice: true } });
+    renderProject();
+  });
+  $("#music-file")?.addEventListener("change", async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    toast("Uploading music…");
+    current = await api(`/api/projects/${p.id}/music`, { raw: true, type: file.type || "audio/mpeg", body: file, method: "POST" });
+    renderProject();
+    $("details.look").open = true;
+  });
+  $("#music-remove")?.addEventListener("click", async () => {
+    current = await api(`/api/projects/${p.id}/music`, { method: "DELETE" });
+    renderProject();
+    $("details.look").open = true;
   });
   $("#del-proj").onclick = async () => {
     if (!confirm(`Delete "${p.title}" and all its media?`)) return;
@@ -274,7 +311,10 @@ function bindProject() {
     current = await api(`/api/projects/${p.id}/generate-all`, {
       body: { steps: missingImages ? ["image", "clip"] : [step], mode: kind === "clip-local" ? "local" : "ai" },
     });
-    toast(step === "clip" ? "Animating scenes… AI video can take a few minutes per clip." : `Generating ${step}s…`);
+    const n = current.scenes.filter((s) => !s.image).length;
+    toast(missingImages || step === "image"
+      ? (cfg.image === "pollinations" ? `Making ${n || current.scenes.length} images. Free images arrive about one every 45 seconds; you can keep editing meanwhile.` : "Generating images…")
+      : step === "clip" ? (cfg.video === "fal" ? "Animating scenes… AI video can take a few minutes per clip." : "Animating scenes…") : `Generating ${step}s…`);
     markWorking(missingImages ? "image" : step);
   }));
   $("#render").onclick = async () => {
